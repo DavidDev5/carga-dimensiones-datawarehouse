@@ -23,5 +23,10 @@ jobs:
       - name: Validar script de dimensiones
         run: sqlfluff parse --dialect tsql sql/cargar_dimensiones.sql
 
-      - name: Validar script de consultas
+      - name: Validar consultas de dimensiones
         run: sqlfluff parse --dialect tsql sql/verificar_dimensiones.sql
+
+      - name: Validar script de hechos
+        run: sqlfluff parse --dialect tsql sql/cargar_facts.sql
+
+
