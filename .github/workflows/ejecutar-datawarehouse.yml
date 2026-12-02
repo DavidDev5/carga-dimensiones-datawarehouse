@@ -1,0 +1,121 @@
+
+name: Ejecutar Data Warehouse
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  ejecutar:
+    runs-on: ubuntu-latest
+
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: "DwItla_2026!Segura"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "bash -c 'echo > /dev/tcp/localhost/1433'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Instalar dependencia SQL Server
+        run: npm install mssql
+
+      - name: Esperar SQL Server
+        run: |
+          for i in {1..30}; do
+            node -e "const sql = require('mssql'); sql.connect({
+              user: 'sa',
+              password: 'DwItla_2026!Segura',
+              server: 'localhost',
+              port: 1433,
+              database: 'master',
+              options: { encrypt: false, trustServerCertificate: true },
+              connectionTimeout: 3000
+            }).then(p => p.close()).then(() => process.exit(0))
+              .catch(() => process.exit(1))" && exit 0
+            echo "Esperando SQL Server..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Ejecutar dimensiones y hechos
+        run: |
+          node <<'NODE'
+          const sql = require('mssql');
+          const fs = require('fs');
+
+          async function main() {
+            const pool = await sql.connect({
+              user: 'sa',
+              password: 'DwItla_2026!Segura',
+              server: 'localhost',
+              port: 1433,
+              database: 'master',
+              options: {
+                encrypt: false,
+                trustServerCertificate: true
+              },
+              requestTimeout: 120000
+            });
+
+            try {
+              for (const file of [
+                'sql/cargar_dimensiones.sql',
+                'sql/cargar_facts.sql'
+              ]) {
+                console.log(`Ejecutando ${file}`);
+                const content = fs.readFileSync(file, 'utf8');
+                const batches = content.split(/^\s*GO\s*$/gim);
+
+                for (const batch of batches) {
+                  if (batch.trim()) {
+                    await pool.request().batch(batch);
+                  }
+                }
+                console.log(`${file}: ejecutado correctamente`);
+              }
+
+              const result = await pool.request().query(`
+                USE DW_ITLA;
+                SELECT COUNT(*) AS TotalHechos,
+                       SUM(TotalVenta) AS TotalVentas
+                FROM dbo.FactVentas;
+              `);
+
+              console.log('RESULTADO FINAL:', result.recordset);
+
+              const row = result.recordset[0];
+
+              if (row.TotalHechos !== 3 ||
+                  Number(row.TotalVentas) !== 39450) {
+                throw new Error('Los resultados no coinciden con lo esperado');
+              }
+
+              console.log('PRUEBA FUNCIONAL SUPERADA');
+            } finally {
+              await pool.close();
+            }
+          }
+
+          main().catch(error => {
+            console.error(error);
+            process.exit(1);
+          });
+          NODE
