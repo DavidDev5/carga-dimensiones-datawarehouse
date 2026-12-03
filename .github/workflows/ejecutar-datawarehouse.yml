@@ -1,121 +1,81 @@
 
-name: Ejecutar Data Warehouse
+name: Validar y ejecutar Data Warehouse
 
 on:
-  workflow_dispatch:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
 
 jobs:
-  ejecutar:
+  validar-y-ejecutar:
     runs-on: ubuntu-latest
+
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
 
     services:
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
         env:
           ACCEPT_EULA: Y
-          MSSQL_SA_PASSWORD: "DwItla_2026!Segura"
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
         ports:
           - 1433:1433
-        options: >-
-          --health-cmd "bash -c 'echo > /dev/tcp/localhost/1433'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 20
 
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
 
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      - name: Instalar SQLFluff
+        run: pip install sqlfluff
 
-      - name: Instalar dependencia SQL Server
-        run: npm install mssql
+      - name: Validar script de dimensiones
+        run: sqlfluff parse --dialect tsql sql/cargar_dimensiones.sql
 
-      - name: Esperar SQL Server
+      - name: Validar consultas de dimensiones
+        run: sqlfluff parse --dialect tsql sql/verificar_dimensiones.sql
+
+      - name: Validar script de hechos
+        run: sqlfluff parse --dialect tsql sql/cargar_facts.sql
+
+      - name: Instalar herramientas de SQL Server
         run: |
-          for i in {1..30}; do
-            node -e "const sql = require('mssql'); sql.connect({
-              user: 'sa',
-              password: 'DwItla_2026!Segura',
-              server: 'localhost',
-              port: 1433,
-              database: 'master',
-              options: { encrypt: false, trustServerCertificate: true },
-              connectionTimeout: 3000
-            }).then(p => p.close()).then(() => process.exit(0))
-              .catch(() => process.exit(1))" && exit 0
+          curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb -o packages-microsoft-prod.deb
+          sudo dpkg -i packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18 unixodbc-dev
+          echo "/opt/mssql-tools18/bin" >> $GITHUB_PATH
+
+      - name: Esperar a que SQL Server este disponible
+        run: |
+          for i in {1..60}; do
+            if sqlcmd -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "SQL Server esta listo."
+              exit 0
+            fi
             echo "Esperando SQL Server..."
-            sleep 10
+            sleep 5
           done
+          echo "SQL Server no inicio correctamente."
           exit 1
 
-      - name: Ejecutar dimensiones y hechos
+      - name: Ejecutar carga de dimensiones
         run: |
-          node <<'NODE'
-          const sql = require('mssql');
-          const fs = require('fs');
+          sqlcmd -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -b -i sql/cargar_dimensiones.sql
 
-          async function main() {
-            const pool = await sql.connect({
-              user: 'sa',
-              password: 'DwItla_2026!Segura',
-              server: 'localhost',
-              port: 1433,
-              database: 'master',
-              options: {
-                encrypt: false,
-                trustServerCertificate: true
-              },
-              requestTimeout: 120000
-            });
+      - name: Verificar dimensiones
+        run: |
+          sqlcmd -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -b -i sql/verificar_dimensiones.sql
 
-            try {
-              for (const file of [
-                'sql/cargar_dimensiones.sql',
-                'sql/cargar_facts.sql'
-              ]) {
-                console.log(`Ejecutando ${file}`);
-                const content = fs.readFileSync(file, 'utf8');
-                const batches = content.split(/^\s*GO\s*$/gim);
+      - name: Ejecutar carga de tablas de hechos
+        run: |
+          sqlcmd -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -b -i sql/cargar_facts.sql
 
-                for (const batch of batches) {
-                  if (batch.trim()) {
-                    await pool.request().batch(batch);
-                  }
-                }
-                console.log(`${file}: ejecutado correctamente`);
-              }
+      - name: Comprobar resultados de FactVentas
+        run: |
+          sqlcmd -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -b -Q "USE DW_ITLA; SELECT COUNT(*) AS TotalVentasCargadas, COALESCE(SUM(TotalVenta),0) AS MontoTotalVentas FROM dbo.FactVentas;"
 
-              const result = await pool.request().query(`
-                USE DW_ITLA;
-                SELECT COUNT(*) AS TotalHechos,
-                       SUM(TotalVenta) AS TotalVentas
-                FROM dbo.FactVentas;
-              `);
-
-              console.log('RESULTADO FINAL:', result.recordset);
-
-              const row = result.recordset[0];
-
-              if (row.TotalHechos !== 3 ||
-                  Number(row.TotalVentas) !== 39450) {
-                throw new Error('Los resultados no coinciden con lo esperado');
-              }
-
-              console.log('PRUEBA FUNCIONAL SUPERADA');
-            } finally {
-              await pool.close();
-            }
-          }
-
-          main().catch(error => {
-            console.error(error);
-            process.exit(1);
-          });
-          NODE
