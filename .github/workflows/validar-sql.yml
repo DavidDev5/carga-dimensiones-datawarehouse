@@ -1,5 +1,5 @@
 
-name: Validar archivos SQL
+name: Validar y ejecutar Data Warehouse
 
 on:
   push:
@@ -10,8 +10,20 @@ on:
       - main
 
 jobs:
-  validar:
+  validar_y_ejecutar:
     runs-on: ubuntu-latest
+
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
+
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
+        ports:
+          - 1433:1433
 
     steps:
       - name: Descargar repositorio
@@ -29,4 +41,57 @@ jobs:
       - name: Validar script de hechos
         run: sqlfluff parse --dialect tsql sql/cargar_facts.sql
 
+      - name: Esperar SQL Server
+        shell: bash
+        run: |
+          SQL_CONTAINER_ID=$(docker ps -q --filter "ancestor=mcr.microsoft.com/mssql/server:2022-latest" | head -n 1)
 
+          if [ -z "$SQL_CONTAINER_ID" ]; then
+            echo "No se encontro el contenedor de SQL Server."
+            docker ps -a
+            exit 1
+          fi
+
+          SQLCMD=""
+          for candidate in /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd; do
+            if docker exec "$SQL_CONTAINER_ID" test -x "$candidate"; then
+              SQLCMD="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SQLCMD" ]; then
+            echo "No se encontro sqlcmd en el contenedor."
+            exit 1
+          fi
+
+          echo "SQL_CONTAINER_ID=$SQL_CONTAINER_ID" >> "$GITHUB_ENV"
+          echo "SQLCMD=$SQLCMD" >> "$GITHUB_ENV"
+
+          for i in {1..60}; do
+            if docker exec "$SQL_CONTAINER_ID" "$SQLCMD" -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "SQL Server esta listo."
+              exit 0
+            fi
+            echo "Esperando SQL Server... intento $i"
+            sleep 2
+          done
+
+          echo "SQL Server no inicio correctamente."
+          exit 1
+
+      - name: Ejecutar carga de dimensiones
+        run: |
+          docker exec -i "$SQL_CONTAINER_ID" "$SQLCMD" -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b < sql/cargar_dimensiones.sql
+
+      - name: Verificar dimensiones
+        run: |
+          docker exec -i "$SQL_CONTAINER_ID" "$SQLCMD" -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b < sql/verificar_dimensiones.sql
+
+      - name: Ejecutar carga de hechos
+        run: |
+          docker exec -i "$SQL_CONTAINER_ID" "$SQLCMD" -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b < sql/cargar_facts.sql
+
+      - name: Comprobar registros cargados
+        run: |
+          docker exec "$SQL_CONTAINER_ID" "$SQLCMD" -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -b -Q "USE DW_ITLA; IF (SELECT COUNT(*) FROM dbo.FactVentas) <> 3 THROW 50001, 'La cantidad de ventas cargadas no es la esperada.', 1; SELECT COUNT(*) AS TotalVentasCargadas, SUM(TotalVenta) AS MontoTotal FROM dbo.FactVentas;"
